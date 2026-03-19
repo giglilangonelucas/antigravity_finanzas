@@ -1,0 +1,1027 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TERMINAL_CORE | Finance AI</title>
+  <meta name="description" content="Sistema de gestión financiera personal con IA. Balances, tarjetas, chat y métricas.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&family=Inter:wght@300;400;500;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200">
+  <link rel="stylesheet" href="css/app.css">
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+
+<div id="app">
+  <!-- Botón toggle sidebar (solo desktop) -->
+  <button id="sidebar-toggle" onclick="toggleSidebar()" title="Ocultar/mostrar menú">
+    <span class="material-symbols-outlined" id="sidebar-toggle-icon">menu</span>
+  </button>
+
+  <!-- Vista principal -->
+  <div id="app-view">
+    <div class="loader">INITIALIZING TERMINAL_CORE...</div>
+  </div>
+
+  <!-- Navegación inferior / sidebar -->
+  <nav class="bottom-nav">
+    <a class="nav-item" data-route="dashboard" href="#dashboard">
+      <span class="material-symbols-outlined">dashboard</span>
+      DASHBOARD
+    </a>
+    <a class="nav-item" data-route="chat" href="#chat">
+      <span class="material-symbols-outlined">chat_bubble</span>
+      CHAT
+    </a>
+    <a class="nav-item" data-route="cards" href="#cards">
+      <span class="material-symbols-outlined">credit_card</span>
+      CARDS
+    </a>
+    <a class="nav-item" data-route="exchange" href="#exchange">
+      <span class="material-symbols-outlined">currency_exchange</span>
+      EXCHANGE
+    </a>
+    <a class="nav-item" data-route="metrics" href="#metrics">
+      <span class="material-symbols-outlined">monitoring</span>
+      METRICS
+    </a>
+  </nav>
+</div>
+
+<!-- Chat Input Bar — FUERA de #app para que position:fixed sea relativo al viewport real -->
+<div id="chat-input-bar" style="display:none">
+  <input id="chat-input" placeholder="Gasté 1000 ARS en comida..."
+    onkeydown="if(event.key==='Enter')ChatView.send()">
+  <button class="btn btn-primary" onclick="ChatView.send()">
+    <span class="material-symbols-outlined" style="font-size:18px">send</span>
+  </button>
+</div>
+
+<!-- Toast container -->
+<div class="toast-container" id="toast-container"></div>
+
+<!-- ── Scripts de datos y core ── -->
+<script src="data/mock-data.js"></script>
+<script src="js/storage.js"></script>
+<script src="js/state.js"></script>
+<script src="js/api.js"></script>
+<script src="js/chat-engine.js"></script>
+<script src="js/router.js"></script>
+
+<!-- ── Vistas ── -->
+<script>
+
+// ═══════════════════════════════════════
+//  UTILIDADES GLOBALES
+// ═══════════════════════════════════════
+
+// Sidebar toggle
+function toggleSidebar() {
+  const app = document.getElementById('app');
+  const icon = document.getElementById('sidebar-toggle-icon');
+  const collapsed = app.classList.toggle('sidebar-collapsed');
+  icon.textContent = collapsed ? 'menu_open' : 'menu';
+  localStorage.setItem('tc_sidebar_collapsed', collapsed ? '1' : '0');
+  // Re-posicionar el chat input si está visible
+  if (typeof window.posicionarChatBar === 'function') {
+    // Esperar a que la transición del sidebar termine (220ms)
+    setTimeout(window.posicionarChatBar, 240);
+  }
+}
+
+// Restaurar estado del sidebar al cargar
+(function initSidebar() {
+  if (localStorage.getItem('tc_sidebar_collapsed') === '1') {
+    document.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('app')?.classList.add('sidebar-collapsed');
+      const icon = document.getElementById('sidebar-toggle-icon');
+      if (icon) icon.textContent = 'menu_open';
+    });
+  }
+})();
+
+function showToast(text, type = 'info', duration = 3000) {
+  const container = document.getElementById('toast-container');
+  const toast = document.createElement('div');
+  toast.className = `toast ${type}`;
+  toast.textContent = text;
+  container.appendChild(toast);
+  setTimeout(() => toast.remove(), duration);
+}
+
+function formatCurrency(amount, currency = 'USD', compact = false) {
+  const n = Math.abs(amount);
+  let formatted;
+  if (compact && n >= 1000) {
+    formatted = (n / 1000).toFixed(1) + 'K';
+  } else {
+    const decimals = currency === 'ARS' ? 0 : 2;
+    formatted = n.toLocaleString('es-AR', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+  }
+  return formatted;
+}
+
+function formatDate(dateStr) {
+  const d = new Date(dateStr);
+  const now = new Date();
+  const diff = now - d;
+  if (diff < 86400000) {
+    return d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return 'AYER';
+  return d.toLocaleDateString('es-AR', { day: '2-digit', month: 'short' }).toUpperCase();
+}
+
+function statusBadge(status) {
+  const map = {
+    completed: ['COMPLETADO', 'badge-green'],
+    verified:  ['VERIFICADO', 'badge-blue'],
+    pending:   ['PENDIENTE',  'badge-yellow'],
+    failed:    ['FALLIDO',    'badge-red']
+  };
+  const [label, cls] = map[status] || ['–', 'badge-grey'];
+  return `<span class="badge ${cls}">${label}</span>`;
+}
+
+function categoryColor(cat) {
+  const map = {
+    food:      '#1DFF38',
+    tech:      '#BCC3FF',
+    lifestyle: '#0033FF',
+    services:  '#FFB4AC',
+    fixed:     '#FF3333',
+    income:    '#00E62D',
+    other:     '#8e8fa3'
+  };
+  return map[cat] || '#8e8fa3';
+}
+
+function showModal(html, onClose) {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal">${html}</div>`;
+  document.body.appendChild(overlay);
+  overlay.addEventListener('click', e => {
+    if (e.target === overlay) { overlay.remove(); if (onClose) onClose(); }
+  });
+  return overlay;
+}
+
+// ═══════════════════════════════════════
+//  VISTA: DASHBOARD
+// ═══════════════════════════════════════
+
+const DashboardView = {
+  template() {
+    const bal = State.get('balances');
+    const rates = State.get('exchange_rates');
+    const txs = State.get('transactions') || [];
+    const recent = txs.slice(0, 6);
+    const netWorth = State.getNetWorth(rates);
+    const stats = State.getMonthlyStats();
+    const blueRate = rates?.blue?.sell || 1235;
+
+    const catsData = State.getExpensesByCategory();
+    const totalExp = Object.values(catsData).reduce((s,v)=>s+v,0);
+
+    return `
+    <div class="view-header">
+      <div class="system-tag">TERMINAL_CORE // ${new Date().toLocaleDateString('es-AR', {weekday:'short', day:'2-digit', month:'short'}).toUpperCase()}</div>
+      <div class="flex-between">
+        <h1>DASHBOARD</h1>
+        <button class="btn btn-ghost" onclick="DashboardView.openAddTx()">
+          <span class="material-symbols-outlined" style="font-size:20px">add_circle</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Net Worth -->
+    <div class="panel" style="margin-top:12px; background: linear-gradient(135deg, var(--surface-mid) 0%, var(--surface-high) 100%)">
+      <div class="label-sm">PATRIMONIO NETO TOTAL</div>
+      <div class="value-lg" style="margin-top:6px">$${formatCurrency(netWorth)} USD</div>
+      <div style="font-size:11px; color:var(--outline); margin-top:4px; font-family:var(--font-h); letter-spacing:0.05em">
+        TASA BLUE: $${blueRate.toLocaleString('es-AR')} // UPTIME: ${new Date().toLocaleTimeString('es-AR')}
+      </div>
+    </div>
+
+    <!-- Balances por moneda -->
+    <div style="margin:0 16px 12px">
+      <div class="label-sm" style="padding:0 0 8px">CURRENCY_BALANCES</div>
+      <div style="display:flex;flex-direction:column;gap:1px">
+        ${this._balanceRow('USD',  'UNITED STATES DOLLAR', 'FIAT CURRENCY', bal.usd, null, 'STABLE')}
+        ${this._balanceRow('ARS',  'PESO ARGENTINO',       'LOCAL CURRENCY', bal.ars, -2.4, null)}
+        ${this._balanceRow('USDT','TETHER TRC20',          'DIGITAL ASSET',  bal.usdt, +0.01, null)}
+      </div>
+    </div>
+
+    <!-- Stats del mes -->
+    <div class="grid-2" style="margin:0 16px 12px; gap:1px">
+      <div class="panel" style="margin:0">
+        <div class="label-sm">INGRESOS MES</div>
+        <div class="value-sm text-green mt-4">+$${formatCurrency(stats.income)}</div>
+      </div>
+      <div class="panel" style="margin:0">
+        <div class="label-sm">GASTOS MES</div>
+        <div class="value-sm text-red mt-4">-$${formatCurrency(stats.expenses)}</div>
+      </div>
+    </div>
+
+    <!-- Distribución de gastos -->
+    ${totalExp > 0 ? `
+    <div class="panel">
+      <div class="flex-between mb-0">
+        <div class="label-sm">EXPENSE_DISTRIBUTION</div>
+        <div class="label-sm text-primary">$${formatCurrency(totalExp, 'USD', true)} TOTAL</div>
+      </div>
+      <div style="display:flex;gap:2px;margin-top:10px;height:6px;overflow:hidden">
+        ${Object.entries(catsData).sort((a,b)=>b[1]-a[1]).map(([cat,val])=>
+          `<div style="height:6px;flex:${val};background:${categoryColor(cat)}" title="${cat}: $${val.toFixed(2)}"></div>`
+        ).join('')}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">
+        ${Object.entries(catsData).sort((a,b)=>b[1]-a[1]).map(([cat,val])=>`
+          <div style="display:flex;align-items:center;gap:4px">
+            <div style="width:6px;height:6px;background:${categoryColor(cat)}"></div>
+            <span style="font-size:9px;color:var(--on-surface-var);font-family:var(--font-h);letter-spacing:0.08em;text-transform:uppercase">${cat}</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>` : ''}
+
+    <!-- Transacciones recientes -->
+    <div style="padding:0 16px;margin-bottom:8px">
+      <div class="label-sm">RECENT_TRANS_LOG</div>
+    </div>
+    <div class="tx-list">
+      ${recent.map(tx => this._txRow(tx)).join('')}
+    </div>
+    ${txs.length > 6 ? `<div style="padding:12px 16px;text-align:center"><span class="label-sm text-muted">${txs.length - 6} MÁS TRANSACCIONES</span></div>` : ''}
+    `;
+  },
+
+  _balanceRow(symbol, name, type, amount, change24h, label) {
+    const pulse = symbol === 'ARS' ? 'pulse-red' : 'pulse-green';
+    const changeHtml = change24h !== null
+      ? `<span class="${change24h>=0?'text-green':'text-red'} label-sm">${change24h>=0?'+':''}${change24h}% (24H)</span>`
+      : label ? `<span class="badge badge-green">${label}</span>` : '';
+    return `
+    <div class="panel" style="margin:0;display:flex;align-items:center;gap:12px">
+      <div class="market-pulse ${pulse}" style="width:2px;height:48px;flex-shrink:0"></div>
+      <div style="flex:1">
+        <div class="label-sm">${name}</div>
+        <div style="font-size:9px;color:var(--outline);font-family:var(--font-h);letter-spacing:0.1em;text-transform:uppercase">${type}</div>
+      </div>
+      <div style="text-align:right">
+        <div class="value-sm" style="font-size:16px">${formatCurrency(amount, symbol)}</div>
+        ${changeHtml}
+      </div>
+    </div>`;
+  },
+
+  _txRow(tx) {
+    const isPos = tx.amount > 0;
+    const pulse = isPos ? 'pulse-green' : 'pulse-red';
+    return `
+    <div class="tx-item">
+      <div class="tx-pulse ${pulse}"></div>
+      <div class="tx-info">
+        <div class="tx-desc">${tx.description}</div>
+        <div class="tx-meta">${(tx.category||'–').toUpperCase()} / ${formatDate(tx.date)}</div>
+      </div>
+      <div style="text-align:right">
+        <div class="tx-amount ${isPos?'positive':'negative'}">${isPos?'+':'-'}$${formatCurrency(Math.abs(tx.amount))}</div>
+        ${statusBadge(tx.status)}
+      </div>
+    </div>`;
+  },
+
+  openAddTx() {
+    const modal = showModal(`
+      <h3>NUEVA TRANSACCIÓN</h3>
+      <div class="field">
+        <label>Descripción</label>
+        <input id="tx-desc" placeholder="Ej: SUPERMERCADO">
+      </div>
+      <div class="grid-2" style="gap:12px">
+        <div class="field mb-0">
+          <label>Monto</label>
+          <input id="tx-amount" type="number" placeholder="0.00">
+        </div>
+        <div class="field mb-0">
+          <label>Moneda</label>
+          <select id="tx-currency">
+            <option value="USD">USD</option>
+            <option value="ARS">ARS</option>
+            <option value="USDT">USDT</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label>Tipo</label>
+        <select id="tx-type">
+          <option value="expense">Gasto (-)</option>
+          <option value="income">Ingreso (+)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Categoría</label>
+        <select id="tx-cat">
+          <option value="food">Comida</option>
+          <option value="tech">Tecnología</option>
+          <option value="lifestyle">Lifestyle</option>
+          <option value="services">Servicios</option>
+          <option value="fixed">Costo Fijo</option>
+          <option value="income">Ingreso</option>
+          <option value="other">Otro</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:8px">
+        <button class="btn btn-secondary" style="flex:1" onclick="this.closest('.modal-overlay')?.remove()">CANCELAR</button>
+        <button class="btn btn-primary" style="flex:1" onclick="DashboardView.saveTx()">REGISTRAR</button>
+      </div>
+    `);
+  },
+
+  saveTx() {
+    const desc = document.getElementById('tx-desc')?.value.trim();
+    const amount = parseFloat(document.getElementById('tx-amount')?.value);
+    const currency = document.getElementById('tx-currency')?.value;
+    const type = document.getElementById('tx-type')?.value;
+    const cat = document.getElementById('tx-cat')?.value;
+
+    if (!desc || !amount || isNaN(amount)) {
+      showToast('Completá todos los campos', 'error'); return;
+    }
+
+    State.addTransaction({
+      description: desc.toUpperCase(),
+      category: cat,
+      amount: type === 'expense' ? -Math.abs(amount) : Math.abs(amount),
+      currency
+    });
+
+    document.querySelector('.modal-overlay')?.remove();
+    showToast('Transacción registrada', 'success');
+    Router.navigate('dashboard');
+  },
+
+  onMount() {
+    // Reactive update cuando cambia el estado
+    State.on('transactions', () => {
+      if (Router.currentRoute === 'dashboard') {
+        document.getElementById('app-view').innerHTML = this.template();
+      }
+    });
+    State.on('balances', () => {
+      if (Router.currentRoute === 'dashboard') {
+        document.getElementById('app-view').innerHTML = this.template();
+      }
+    });
+  }
+};
+
+// ═══════════════════════════════════════
+//  VISTA: CHAT AI
+// ═══════════════════════════════════════
+
+const ChatView = {
+  template() {
+    return `
+    <div id="chat-view-inner">
+      <div class="view-header">
+        <div class="system-tag">TERMINAL_CORE // AI_INTERFACE</div>
+        <div class="flex-between">
+          <h1>FINANCE CHAT AI</h1>
+          <button class="btn btn-ghost" onclick="ChatView.clearHistory()" title="Limpiar historial">
+            <span class="material-symbols-outlined" style="font-size:18px">delete_sweep</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="chat-messages" style="flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:8px;padding-bottom:80px">
+        ${this._renderMessages()}
+      </div>
+    </div>
+    `;
+  },
+
+  onMount() {
+    const bar = document.getElementById('chat-input-bar');
+    if (!bar) return;
+
+    // Mostrar el input bar (el CSS maneja position y tamaño)
+    bar.style.display = 'flex';
+    // Limpiar overrides de JS previos para que el CSS tome el control
+    bar.style.left = '';
+    bar.style.width = '';
+
+    // Scroll al final de los mensajes
+    setTimeout(() => {
+      const msgs = document.getElementById('chat-messages');
+      if (msgs) msgs.scrollTop = msgs.scrollHeight;
+    }, 50);
+  },
+
+  _renderMessages() {
+    const history = State.get('chat_history') || [];
+    return history.map(msg => this._msgBubble(msg)).join('');
+  },
+
+  _msgBubble(msg) {
+    const isUser = msg.role === 'user';
+    const time = new Date(msg.timestamp).toLocaleTimeString('es-AR', {hour:'2-digit',minute:'2-digit'});
+    const text = msg.text.replace(/\n/g, '<br>');
+    return `
+    <div style="display:flex;justify-content:${isUser?'flex-end':'flex-start'};padding:0 12px">
+      <div style="max-width:80%;background:${isUser?'var(--primary-dark)':'var(--surface-highest)'};padding:10px 14px;
+        font-size:13px;color:${isUser?'#fff':'var(--on-surface)'};line-height:1.6;font-family:var(--font-b)">
+        ${text}
+        <div style="font-size:9px;color:${isUser?'rgba(255,255,255,0.5)':'var(--outline)'};margin-top:4px;text-align:right;font-family:var(--font-h);letter-spacing:0.08em">${time}</div>
+      </div>
+    </div>`;
+  },
+
+  async send() {
+    const input = document.getElementById('chat-input');
+    const text = input?.value.trim();
+    if (!text) return;
+
+    input.value = '';
+
+    // Agregar mensaje del usuario
+    State.addChatMessage({ role: 'user', text });
+    this._appendMessage({ role: 'user', text, timestamp: new Date().toISOString() });
+
+    // Typing indicator
+    const typing = document.createElement('div');
+    typing.id = 'typing-indicator';
+    typing.style.cssText = 'padding:0 12px';
+    typing.innerHTML = `<div style="background:var(--surface-highest);padding:10px 14px;display:inline-block"><span class="loader" style="height:auto;padding:0">PROCESANDO...</span></div>`;
+    document.getElementById('chat-messages')?.appendChild(typing);
+    this._scrollBottom();
+
+    // Procesar comando
+    const response = await ChatEngine.process(text);
+    typing.remove();
+
+    // Agregar respuesta
+    State.addChatMessage({ role: 'assistant', text: response.text });
+    this._appendMessage({ role: 'assistant', text: response.text, timestamp: new Date().toISOString() });
+    this._scrollBottom();
+  },
+
+  _appendMessage(msg) {
+    const container = document.getElementById('chat-messages');
+    if (!container) return;
+    const div = document.createElement('div');
+    div.innerHTML = this._msgBubble(msg);
+    container.appendChild(div.firstElementChild);
+    this._scrollBottom();
+  },
+
+  _scrollBottom() {
+    const c = document.getElementById('chat-messages');
+    if (c) c.scrollTop = c.scrollHeight;
+  },
+
+  clearHistory() {
+    if (!confirm('¿Borrar historial de chat?')) return;
+    State.set('chat_history', [{ role: 'assistant', text: 'TERMINAL_CORE ONLINE. Historial limpiado.', timestamp: new Date().toISOString() }]);
+    Router.navigate('chat');
+  },
+
+  onMount() {
+    setTimeout(() => this._scrollBottom(), 50);
+    document.getElementById('chat-input')?.focus();
+  }
+};
+
+// ═══════════════════════════════════════
+//  VISTA: CARDS
+// ═══════════════════════════════════════
+
+const CardsView = {
+  template() {
+    const cards = State.get('cards') || [];
+    return `
+    <div class="view-header">
+      <div class="system-tag">TERMINAL_CORE // CREDIT_MANAGEMENT</div>
+      <div class="flex-between">
+        <h1>CARD_VAULT</h1>
+        <button class="btn btn-ghost" onclick="CardsView.openAddCard()">
+          <span class="material-symbols-outlined" style="font-size:20px">add_card</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Tarjetas -->
+    <div style="display:flex;flex-direction:column;gap:1px;margin:12px 0">
+      ${cards.map(c => this._cardPanel(c)).join('')}
+    </div>
+
+    ${cards.length === 0 ? `
+      <div class="panel flex-center" style="flex-direction:column;gap:12px;padding:40px">
+        <span class="material-symbols-outlined" style="font-size:48px;color:var(--outline)">credit_card_off</span>
+        <div class="label-sm">NO HAY TARJETAS REGISTRADAS</div>
+        <button class="btn btn-primary" onclick="CardsView.openAddCard()">AGREGAR TARJETA</button>
+      </div>` : ''}
+
+    <!-- Cuotas pendientes -->
+    ${this._installmentsSection(cards)}
+    `;
+  },
+
+  _cardPanel(card) {
+    const usedPct = Math.min((card.balance / card.limit) * 100, 100);
+    const txs = (State.get('transactions') || []).filter(tx => tx.card_id === card.id);
+    return `
+    <div class="panel" style="margin:0 16px">
+      <div class="market-pulse ${card.status==='active'?'pulse-green':'pulse-red'}" style="margin-bottom:12px"></div>
+      <!-- Card visual -->
+      <div style="background:${card.color};background:linear-gradient(135deg,${card.color},${card.color}cc);padding:20px 16px;margin-bottom:16px;position:relative;overflow:hidden">
+        <div style="position:absolute;top:-20px;right:-20px;width:100px;height:100px;border-radius:50%;background:rgba(255,255,255,0.05)"></div>
+        <div style="position:absolute;bottom:-30px;right:40px;width:80px;height:80px;border-radius:50%;background:rgba(255,255,255,0.04)"></div>
+        <div class="label-sm" style="color:rgba(255,255,255,0.7);letter-spacing:0.15em">${card.brand} // ${card.name}</div>
+        <div style="margin-top:16px;font-family:var(--font-h);font-size:15px;letter-spacing:0.25em;color:#fff">•••• •••• •••• ${card.last4}</div>
+        <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:flex-end">
+          <div>
+            <div style="font-size:9px;color:rgba(255,255,255,0.6);font-family:var(--font-h);letter-spacing:0.12em">SALDO UTILIZADO</div>
+            <div style="font-size:20px;font-weight:700;color:#fff;font-family:var(--font-h)">$${formatCurrency(card.balance)}</div>
+          </div>
+          <div style="text-align:right">
+            <div style="font-size:9px;color:rgba(255,255,255,0.6);font-family:var(--font-h);letter-spacing:0.12em">LÍMITE</div>
+            <div style="font-size:14px;color:rgba(255,255,255,0.9);font-family:var(--font-h)">$${formatCurrency(card.limit)}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Barra de uso -->
+      <div style="margin-bottom:12px">
+        <div class="flex-between" style="margin-bottom:4px">
+          <div class="label-sm">USO DE CRÉDITO</div>
+          <div class="label-sm text-primary">${usedPct.toFixed(0)}%</div>
+        </div>
+        <div style="height:2px;background:var(--outline-var)">
+          <div style="height:2px;width:${usedPct}%;background:${usedPct>80?'var(--red)':usedPct>50?'var(--yellow)':'var(--green)'}"></div>
+        </div>
+      </div>
+
+      <!-- Movimientos de la tarjeta -->
+      ${txs.length > 0 ? `
+        <div class="label-sm" style="margin-bottom:8px">ÚLTIMOS MOVIMIENTOS</div>
+        <div style="display:flex;flex-direction:column;gap:1px">
+          ${txs.slice(0,3).map(tx=>`
+            <div class="flex-between" style="padding:6px 0;border-bottom:1px solid var(--outline-var)">
+              <div>
+                <div style="font-size:11px;font-family:var(--font-h);font-weight:600">${tx.description}</div>
+                <div style="font-size:9px;color:var(--outline);font-family:var(--font-h)">${formatDate(tx.date)}</div>
+              </div>
+              <div class="tx-amount ${tx.amount>0?'positive':'negative'}" style="font-size:12px">
+                ${tx.amount>0?'+':'-'}$${formatCurrency(Math.abs(tx.amount))}
+              </div>
+            </div>`).join('')}
+        </div>` : '<div class="label-sm text-muted">SIN MOVIMIENTOS</div>'}
+    </div>`;
+  },
+
+  _installmentsSection(cards) {
+    const allInst = cards.flatMap(c => (c.installments || []).map(i => ({...i, card_name: c.name})));
+    if (!allInst.length) return '';
+    return `
+    <div style="padding:16px 16px 8px">
+      <div class="label-sm">CUOTAS_ACTIVAS</div>
+    </div>
+    ${allInst.map(inst => `
+    <div class="panel" style="margin:0 16px 1px">
+      <div class="flex-between">
+        <div>
+          <div class="tx-desc">${inst.description}</div>
+          <div class="tx-meta">${inst.card_name}</div>
+        </div>
+        <div style="text-align:right">
+          <div class="value-sm" style="font-size:14px">$${formatCurrency(inst.installment_amount, inst.currency)}</div>
+          <div class="label-sm text-muted">${inst.paid_installments}/${inst.total_installments} PAGADAS</div>
+        </div>
+      </div>
+      <div style="margin-top:8px;height:2px;background:var(--outline-var)">
+        <div style="height:2px;width:${(inst.paid_installments/inst.total_installments*100).toFixed(0)}%;background:var(--primary-dark)"></div>
+      </div>
+      <div class="label-sm text-muted" style="margin-top:4px">PRÓXIMO VENC: ${inst.next_due || '–'}</div>
+    </div>`).join('')}`;
+  },
+
+  openAddCard() {
+    showModal(`
+      <h3>NUEVA TARJETA</h3>
+      <div class="field">
+        <label>Nombre</label>
+        <input id="card-name" placeholder="Ej: VISA PLATINUM">
+      </div>
+      <div class="field">
+        <label>Últimos 4 dígitos</label>
+        <input id="card-last4" placeholder="0000" maxlength="4" type="text" inputmode="numeric" pattern="[0-9]{4}">
+      </div>
+      <div class="grid-2" style="gap:12px">
+        <div class="field mb-0">
+          <label>Límite (USD)</label>
+          <input id="card-limit" type="number" placeholder="10000">
+        </div>
+        <div class="field mb-0">
+          <label>Marca</label>
+          <select id="card-brand">
+            <option>VISA</option>
+            <option>MC</option>
+            <option>AMEX</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:16px">
+        <button class="btn btn-secondary" style="flex:1" onclick="this.closest('.modal-overlay')?.remove()">CANCELAR</button>
+        <button class="btn btn-primary" style="flex:1" onclick="CardsView.saveCard()">AGREGAR</button>
+      </div>
+    `);
+  },
+
+  saveCard() {
+    const nameEl  = document.getElementById('card-name');
+    const last4El = document.getElementById('card-last4');
+    const limitEl = document.getElementById('card-limit');
+    const brandEl = document.getElementById('card-brand');
+
+    const name  = nameEl?.value?.trim() || '';
+    const last4 = String(last4El?.value || '').trim().replace(/\D/g,'');
+    const limit = parseFloat(limitEl?.value);
+    const brand = brandEl?.value || 'VISA';
+    const colorMap = { VISA: '#0033FF', MC: '#201f1f', AMEX: '#0a2a4a' };
+
+    if (!name)  { showToast('Ingresá un nombre para la tarjeta', 'error'); nameEl?.focus();  return; }
+    if (!last4 || last4.length < 4) { showToast('Ingresá 4 dígitos válidos', 'error'); last4El?.focus(); return; }
+    if (!limit || isNaN(limit) || limit <= 0) { showToast('Ingresá un límite válido', 'error'); limitEl?.focus(); return; }
+
+    State.addCard({ name: name.toUpperCase(), last4, limit, balance: 0, brand, color: colorMap[brand] || '#0033FF' });
+    document.querySelector('.modal-overlay')?.remove();
+    showToast('Tarjeta agregada (✓)', 'success');
+    // Forzar re-render directo (no hash navigate, que no dispara si ya estás en #cards)
+    const container = document.getElementById('app-view');
+    if (container) {
+      container.innerHTML = CardsView.template();
+      CardsView.onMount();
+    }
+  },
+
+  onMount() {}
+};
+
+// ═══════════════════════════════════════
+//  VISTA: EXCHANGE
+// ═══════════════════════════════════════
+
+const ExchangeView = {
+  template() {
+    const rates = State.get('exchange_rates');
+    const log = State.get('exchange_log') || [];
+    const lastUpdate = rates?.lastUpdate ? new Date(rates.lastUpdate).toLocaleTimeString('es-AR') : '–';
+
+    return `
+    <div class="view-header">
+      <div class="system-tag">TERMINAL_CORE // EXCHANGE_SERVICES // STATUS: OPERATIONAL</div>
+      <div class="flex-between">
+        <h1>COTIZACIONES</h1>
+        <button class="btn btn-ghost" onclick="ExchangeView.refreshRates()">
+          <span class="material-symbols-outlined" id="refresh-icon" style="font-size:18px">refresh</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Live Quotes -->
+    <div class="panel">
+      <div class="flex-between" style="margin-bottom:12px">
+        <div class="label-sm">LIVE_QUOTES</div>
+        <div class="label-sm text-muted">UPD: ${lastUpdate}</div>
+      </div>
+      ${this._tickerRow('DOLAR_BLUE', rates?.blue?.buy || '–', rates?.blue?.sell || '–', 'blue')}
+      ${this._tickerRow('DOLAR_OFICIAL', rates?.oficial?.buy || '–', rates?.oficial?.sell || '–', 'oficial')}
+      ${this._tickerRow('DOLAR_CRIPTO', (rates?.cripto?.buy||0).toFixed(2), (rates?.cripto?.sell||0).toFixed(2), 'cripto')}
+    </div>
+
+    <!-- Conversion Engine -->
+    <div class="panel">
+      <div class="label-sm" style="margin-bottom:12px">CONVERSION_ENGINE</div>
+      <div class="grid-2" style="gap:12px">
+        <div class="field mb-0">
+          <label>Monto</label>
+          <input id="conv-amount" type="number" placeholder="100" oninput="ExchangeView.calculateConversion()">
+        </div>
+        <div class="field mb-0">
+          <label>De</label>
+          <select id="conv-from" onchange="ExchangeView.calculateConversion()">
+            <option value="USD">USD</option>
+            <option value="ARS">ARS</option>
+            <option value="USDT">USDT</option>
+          </select>
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px">
+        <label>A</label>
+        <select id="conv-to" onchange="ExchangeView.calculateConversion()">
+          <option value="ARS">ARS (Blue)</option>
+          <option value="USD">USD</option>
+          <option value="USDT">USDT</option>
+          <option value="ARS_OFICIAL">ARS (Oficial)</option>
+        </select>
+      </div>
+      <!-- Tasa personalizada -->
+      <div class="field" style="margin-top:8px">
+        <label>Tasa personalizada (opcional)</label>
+        <input id="conv-custom-rate" type="number" placeholder="Ej: 1280 — dejar vacío para usar cotización automática" oninput="ExchangeView.calculateConversion()" style="font-size:12px">
+      </div>
+      <div style="font-size:10px;color:var(--outline);font-family:var(--font-h);letter-spacing:0.05em;margin-bottom:8px">
+        * Si ingresás una tasa manual, se usa para la conversión y se guarda en el log
+      </div>
+      <div id="conv-result" style="background:var(--surface-low);padding:14px;margin-top:4px">
+        <div class="label-sm">RESULTADO</div>
+        <div class="value-md mt-4" id="conv-value">–</div>
+        <div class="label-sm text-muted mt-4" id="conv-rate">Ingresá un monto para calcular</div>
+      </div>
+      <button class="btn btn-primary btn-full" style="margin-top:12px" onclick="ExchangeView.logConversion()">
+        REGISTRAR CONVERSIÓN
+      </button>
+    </div>
+
+    <!-- Log de cambios -->
+    ${log.length > 0 ? `
+    <div style="padding:0 16px 8px">
+      <div class="label-sm">LOG_DE_CAMBIOS</div>
+    </div>
+    <div class="tx-list">
+      ${log.map(e => `
+        <div class="tx-item">
+          <div class="tx-info">
+            <div class="tx-desc">${e.from_currency} → ${e.to_currency}</div>
+            <div class="tx-meta">${new Date(e.date).toLocaleString('es-AR')} // TX_ID: ${e.tx_id}</div>
+          </div>
+          <div style="text-align:right">
+            <div class="value-sm" style="font-size:14px">${e.to_amount.toLocaleString('es-AR', {minimumFractionDigits:2})}</div>
+            <div class="label-sm text-muted">${e.to_currency}</div>
+          </div>
+        </div>`).join('')}
+    </div>` : ''}
+    `;
+  },
+
+  _tickerRow(name, buy, sell, type) {
+    return `
+    <div class="ticker-row">
+      <div>
+        <div style="font-family:var(--font-h);font-size:10px;font-weight:700;letter-spacing:0.1em;color:var(--primary)">${name}</div>
+      </div>
+      <div style="display:flex;gap:20px;text-align:right">
+        <div>
+          <div class="label-sm">COMPRA</div>
+          <div style="font-family:var(--font-h);font-size:14px;font-weight:600;color:var(--on-surface)">$${buy}</div>
+        </div>
+        <div>
+          <div class="label-sm">VENTA</div>
+          <div style="font-family:var(--font-h);font-size:14px;font-weight:600;color:var(--green)">$${sell}</div>
+        </div>
+      </div>
+    </div>`;
+  },
+
+  calculateConversion() {
+    const amount = parseFloat(document.getElementById('conv-amount')?.value);
+    const from = document.getElementById('conv-from')?.value;
+    const to = document.getElementById('conv-to')?.value;
+    const customRate = parseFloat(document.getElementById('conv-custom-rate')?.value);
+    if (!amount || isNaN(amount)) { document.getElementById('conv-value').textContent = '–'; return; }
+
+    const rates = State.get('exchange_rates');
+    let result, usedRate, rateLabel;
+
+    if (customRate && !isNaN(customRate) && customRate > 0) {
+      // Usar tasa personalizada: sobreescribir temporalmente la tasa blue
+      const customRates = { ...rates, blue: { buy: customRate * 0.98, sell: customRate }, oficial: rates?.oficial, cripto: rates?.cripto };
+      result = API.convert(amount, from, to, customRates);
+      usedRate = customRate;
+      rateLabel = `Tasa manual: $${customRate} ⚡`;
+    } else {
+      result = API.convert(amount, from, to, rates);
+      usedRate = rates?.blue?.sell || 1235;
+      rateLabel = `Tasa automática: $${usedRate} (Blue)`;
+    }
+
+    document.getElementById('conv-value').textContent = `${result.toLocaleString('es-AR', {minimumFractionDigits:2})} ${to.replace('_OFICIAL','')}`;
+    document.getElementById('conv-rate').textContent = rateLabel;
+    document.getElementById('conv-result').style.borderLeft = (customRate && !isNaN(customRate)) ? '2px solid var(--yellow)' : '2px solid var(--primary-dark)';
+  },
+
+  logConversion() {
+    const amount = parseFloat(document.getElementById('conv-amount')?.value);
+    const from = document.getElementById('conv-from')?.value;
+    const to = document.getElementById('conv-to')?.value;
+    const customRate = parseFloat(document.getElementById('conv-custom-rate')?.value);
+    if (!amount || isNaN(amount)) { showToast('Ingresá un monto válido', 'error'); return; }
+
+    const rates = State.get('exchange_rates');
+    const hasCustom = customRate && !isNaN(customRate) && customRate > 0;
+    const appliedRates = hasCustom
+      ? { ...rates, blue: { buy: customRate * 0.98, sell: customRate } }
+      : rates;
+    const result = API.convert(amount, from, to, appliedRates);
+    const usedRate = hasCustom ? customRate : (rates?.blue?.sell || 1235);
+    const rateType = hasCustom ? 'MANUAL' : 'BLUE';
+
+    State.addExchangeLog({ from_currency: from, to_currency: to, from_amount: amount, to_amount: result, rate: usedRate, type: rateType });
+    showToast(`Conversión registrada a tasa $${usedRate} (${rateType})`, 'success');
+    Router.navigate('exchange');
+  },
+
+  async refreshRates() {
+    const icon = document.getElementById('refresh-icon');
+    if (icon) icon.style.animation = 'spin 1s linear infinite';
+    const style = document.createElement('style');
+    style.textContent = '@keyframes spin { to { transform: rotate(360deg); } }';
+    document.head.appendChild(style);
+
+    const rates = await API.fetchExchangeRates();
+    showToast(`Dólar Blue: $${rates?.blue?.sell || '–'}`, 'success');
+    Router.navigate('exchange');
+  },
+
+  onMount() {
+    // Auto-fetch en segundo plano
+    API.fetchExchangeRates().then(() => {
+      if (Router.currentRoute === 'exchange') {
+        document.getElementById('app-view').innerHTML = this.template();
+      }
+    });
+  }
+};
+
+// ═══════════════════════════════════════
+//  VISTA: METRICS
+// ═══════════════════════════════════════
+
+const MetricsView = {
+  _charts: [],
+
+  template() {
+    const stats = State.getMonthlyStats();
+    const ratio = stats.income > 0 ? (stats.expenses / stats.income) : 1;
+    const score = ratio < 0.3 ? 'A+' : ratio < 0.5 ? 'A' : ratio < 0.7 ? 'B+' : ratio < 0.9 ? 'B' : 'C';
+    const scoreColor = ratio < 0.5 ? 'var(--green)' : ratio < 0.8 ? 'var(--yellow)' : 'var(--red)';
+
+    return `
+    <div class="view-header">
+      <div class="system-tag">TERMINAL_CORE // FINANCIAL_METRICS</div>
+      <h1>METRICS</h1>
+    </div>
+
+    <!-- KPI Row -->
+    <div class="grid-3" style="margin:12px 16px;gap:1px">
+      <div class="panel" style="margin:0;text-align:center">
+        <div class="label-sm">INGRESOS</div>
+        <div style="font-family:var(--font-h);font-size:16px;font-weight:700;color:var(--green);margin-top:4px">$${formatCurrency(stats.income,'USD',true)}</div>
+      </div>
+      <div class="panel" style="margin:0;text-align:center">
+        <div class="label-sm">GASTOS</div>
+        <div style="font-family:var(--font-h);font-size:16px;font-weight:700;color:var(--red);margin-top:4px">$${formatCurrency(stats.expenses,'USD',true)}</div>
+      </div>
+      <div class="panel" style="margin:0;text-align:center">
+        <div class="label-sm">SCORE</div>
+        <div style="font-family:var(--font-h);font-size:20px;font-weight:700;color:${scoreColor};margin-top:4px">${score}</div>
+      </div>
+    </div>
+
+    <!-- Flow Analysis -->
+    <div class="panel">
+      <div class="label-sm" style="margin-bottom:12px">FLOW_ANALYSIS — INGRESO VS GASTOS</div>
+      <canvas id="chart-flow" height="180"></canvas>
+    </div>
+
+    <!-- Category Breakdown -->
+    <div class="panel">
+      <div class="label-sm" style="margin-bottom:12px">STRUCTURAL_BREAKDOWN — POR CATEGORÍA</div>
+      <canvas id="chart-cats" height="200"></canvas>
+    </div>
+
+    <!-- Daily Pattern -->
+    <div class="panel">
+      <div class="label-sm" style="margin-bottom:12px">PULSE_DENSITY — PATRÓN DIARIO DE GASTOS</div>
+      <canvas id="chart-days" height="150"></canvas>
+    </div>
+    `;
+  },
+
+  onMount() {
+    // Destruir charts anteriores
+    this._charts.forEach(c => c.destroy());
+    this._charts = [];
+
+    const txs = State.get('transactions') || [];
+    Chart.defaults.color = '#8e8fa3';
+    Chart.defaults.borderColor = '#444657';
+    Chart.defaults.font.family = 'Inter';
+
+    // Flow chart (últimos 7 días)
+    const days = [];
+    const income = [];
+    const expenses = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const dayStr = d.toLocaleDateString('es-AR', { weekday: 'short' }).toUpperCase();
+      days.push(dayStr);
+      const dayTxs = txs.filter(tx => {
+        const txd = new Date(tx.date);
+        return txd.toDateString() === d.toDateString();
+      });
+      income.push(dayTxs.filter(t=>t.amount>0).reduce((s,t)=>s+t.amount,0));
+      expenses.push(dayTxs.filter(t=>t.amount<0).reduce((s,t)=>s+Math.abs(t.amount),0));
+    }
+
+    const ctxFlow = document.getElementById('chart-flow');
+    if (ctxFlow) {
+      this._charts.push(new Chart(ctxFlow, {
+        type: 'bar',
+        data: {
+          labels: days,
+          datasets: [
+            { label: 'Ingresos', data: income,   backgroundColor: 'rgba(29,255,56,0.3)',  borderColor: '#1DFF38', borderWidth: 1 },
+            { label: 'Gastos',   data: expenses, backgroundColor: 'rgba(255,51,51,0.3)', borderColor: '#ff3333', borderWidth: 1 }
+          ]
+        },
+        options: { scales: { x: { grid: { display: false } }, y: { beginAtZero: true } }, plugins: { legend: { position: 'bottom' } }, responsive: true }
+      }));
+    }
+
+    // Category pie
+    const cats = State.getExpensesByCategory();
+    const catLabels = Object.keys(cats).map(k => k.toUpperCase());
+    const catData = Object.values(cats);
+    const catColors = Object.keys(cats).map(k => categoryColor(k));
+
+    const ctxCats = document.getElementById('chart-cats');
+    if (ctxCats && catData.length) {
+      this._charts.push(new Chart(ctxCats, {
+        type: 'doughnut',
+        data: { labels: catLabels, datasets: [{ data: catData, backgroundColor: catColors, borderWidth: 0 }] },
+        options: { plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 10 } } } }, responsive: true, cutout: '65%' }
+      }));
+    }
+
+    // Daily pattern (gasto por día de semana)
+    const weekDays = ['Dom','Lun','Mar','Mie','Jue','Vie','Sab'];
+    const weekData = Array(7).fill(0);
+    txs.filter(t=>t.amount<0).forEach(tx => {
+      const d = new Date(tx.date).getDay();
+      weekData[d] += Math.abs(tx.amount);
+    });
+
+    const ctxDays = document.getElementById('chart-days');
+    if (ctxDays) {
+      this._charts.push(new Chart(ctxDays, {
+        type: 'bar',
+        data: {
+          labels: weekDays,
+          datasets: [{ data: weekData, backgroundColor: weekData.map(v => v === Math.max(...weekData) ? '#0033FF' : 'rgba(0,51,255,0.25)'), borderWidth: 0 }]
+        },
+        options: { scales: { x: { grid: { display: false } }, y: { beginAtZero: true } }, plugins: { legend: { display: false } }, responsive: true }
+      }));
+    }
+  }
+};
+
+// ═══════════════════════════════════════
+//  BOOTSTRAP
+// ═══════════════════════════════════════
+
+document.addEventListener('DOMContentLoaded', () => {
+  // Inicializar estado
+  State.init();
+
+  // Definir rutas
+  Router.define({
+    dashboard: { template: () => DashboardView.template(), onMount: () => DashboardView.onMount() },
+    chat:      { template: () => ChatView.template(),      onMount: () => ChatView.onMount() },
+    cards:     { template: () => CardsView.template(),     onMount: () => CardsView.onMount() },
+    exchange:  { template: () => ExchangeView.template(),  onMount: () => ExchangeView.onMount() },
+    metrics:   { template: () => MetricsView.template(),   onMount: () => MetricsView.onMount() }
+  });
+
+  // Iniciar router
+  Router.init();
+
+  // Auto-fetch cotizaciones en background
+  API.fetchExchangeRates().catch(() => {});
+
+  console.log('[TERMINAL_CORE] System online ✓');
+});
+
+</script>
+</body>
+</html>
